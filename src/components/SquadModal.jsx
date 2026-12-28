@@ -1,8 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
 import { X, ChevronLeft, ChevronRight, ArrowLeftRight } from 'lucide-react';
 import JerseySvg from './JerseySvg.jsx';
+import SquadOverviewHeader from './SquadOverviewHeader.jsx';
 import { fetchJson } from '../utils/api.js';
-import { getChipMeta, getPositionLabel, formatNum } from '../utils/format.js';
+import { computeSquadOverview } from '../utils/analytics.js';
+import { getPositionLabel, formatNum } from '../utils/format.js';
 
 export default function SquadModal({
   isOpen,
@@ -12,13 +14,18 @@ export default function SquadModal({
   availableGws = [],
   bootstrap,
   fixtures = [],
+  histories = {},
+  perGwRows = {},
+  chipWindows = null,
 }) {
   const [gw, setGw] = useState(initialGw);
   const [picksData, setPicksData] = useState(null);
   const [liveData, setLiveData] = useState(null);
+  const [entryInfo, setEntryInfo] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [selectedElId, setSelectedElId] = useState(null);
+  const [pitchView, setPitchView] = useState(true);
 
   useEffect(() => {
     if (isOpen && initialGw) {
@@ -26,6 +33,21 @@ export default function SquadModal({
       setSelectedElId(null);
     }
   }, [isOpen, initialGw, entry?.entry]);
+
+  useEffect(() => {
+    if (!isOpen || !entry?.entry) return;
+    let cancelled = false;
+    fetchJson(`/api/entry/${entry.entry}/info`)
+      .then((info) => {
+        if (!cancelled) setEntryInfo(info);
+      })
+      .catch(() => {
+        if (!cancelled) setEntryInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, entry?.entry]);
 
   useEffect(() => {
     if (!isOpen || !entry?.entry || !gw) return;
@@ -74,6 +96,25 @@ export default function SquadModal({
     return { elements, teams, gwFixturesByTeam };
   }, [bootstrap, fixtures, gw]);
 
+  const overview = useMemo(() => {
+    if (!entry) return null;
+    const gwRows = perGwRows?.[gw] || [];
+    const leagueAvgNet = gwRows.length
+      ? gwRows.reduce((sum, r) => sum + (Number(r.net) || 0), 0) / gwRows.length
+      : null;
+    const evInfo = bootstrap?.events?.find((e) => e.id === gw);
+    return computeSquadOverview({
+      entry,
+      entryInfo,
+      history: histories?.[entry.entry] || null,
+      picksData,
+      gw,
+      leagueAvgNet,
+      fplAvgScore: evInfo?.average_entry_score ?? null,
+      chipWindows,
+    });
+  }, [entry, entryInfo, histories, picksData, gw, perGwRows, bootstrap, chipWindows]);
+
   if (!isOpen || !entry) return null;
 
   const gwIdx = availableGws.indexOf(gw);
@@ -108,13 +149,66 @@ export default function SquadModal({
   const rows = [byPos(1), byPos(2), byPos(3), byPos(4)].filter((r) => r.length > 0);
 
   const selectedPlayer = picks.find((p) => p.element === selectedElId) || null;
-  const chipMeta = getChipMeta(picksData?.active_chip);
   const eh = picksData?.entry_history;
 
   const autoSubs = (picksData?.automatic_subs || []).map((sub) => ({
     inName: lookups.elements[sub.element_in]?.web_name || `#${sub.element_in}`,
     outName: lookups.elements[sub.element_out]?.web_name || `#${sub.element_out}`,
   }));
+
+  const renderListRow = (p, isBench = false) => {
+    const isTc = p.is_captain && p.multiplier === 3;
+    const st = p.live?.stats || {};
+    return (
+      <tr
+        key={p.element}
+        className={`clickable-row ${selectedElId === p.element ? 'row-selected' : ''} ${isBench ? 'row-dimmed' : ''}`}
+        onClick={() => setSelectedElId(selectedElId === p.element ? null : p.element)}
+      >
+        <td className="mono text-xs">{getPositionLabel(p.el?.element_type)}</td>
+        <td>
+          <div className="flex items-center gap-2">
+            <JerseySvg teamShort={p.team?.short_name} isGk={p.isGk} size={24} />
+            <div>
+              <div className="font-bold" style={{ lineHeight: 1.2 }}>
+                {p.el?.web_name || `#${p.element}`}{' '}
+                {p.is_captain && (
+                  <span className={`badge-chip ${isTc ? 'chip-tc' : 'chip-wc'}`} style={{ marginLeft: 3 }}>
+                    {isTc ? 'TC' : 'C'}
+                  </span>
+                )}
+                {p.is_vice_captain && !p.is_captain && (
+                  <span className="badge badge-neutral" style={{ marginLeft: 3, padding: '1px 5px', fontSize: 10 }}>
+                    VC
+                  </span>
+                )}
+              </div>
+              <div className="text-xs text-muted">
+                {p.team?.short_name} · {p.opp}
+              </div>
+            </div>
+          </div>
+        </td>
+        <td className="num text-xs">{st.minutes ?? 0}&apos;</td>
+        <td className="num text-xs">{st.goals_scored ?? 0}/{st.assists ?? 0}</td>
+        <td className="num text-xs">{st.clean_sheets ?? 0}</td>
+        <td className="num text-xs">
+          {st.bonus ?? 0} <span className="text-muted">({st.bps ?? 0})</span>
+        </td>
+        <td className="num text-xs">
+          {st.expected_goals ?? '0.00'}/{st.expected_assists ?? '0.00'}
+        </td>
+        <td className="num font-bold">
+          <span className={!isBench && p.multiplier > 1 ? 'text-emerald' : ''}>
+            {isBench ? p.rawPts : p.displayPts}
+          </span>
+          {!isBench && p.multiplier > 1 && (
+            <div className="text-xs text-muted">({p.rawPts}×{p.multiplier})</div>
+          )}
+        </td>
+      </tr>
+    );
+  };
 
   return (
     <div
@@ -127,138 +221,175 @@ export default function SquadModal({
       }}
     >
       <div className="modal">
-        {/* Header */}
-        <div className="modal-header">
-          <div>
-            <div className="flex items-center gap-2 wrap">
-              <h3 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>{entry.entry_name}</h3>
-              {chipMeta && <span className={`badge-chip ${chipMeta.colorClass}`}>{chipMeta.label}</span>}
-            </div>
-            <div className="text-sm text-muted">
-              {entry.player_name} · ID <span className="mono">{entry.entry}</span>
-              {eh && (
-                <>
-                  {' '}· Gross <strong className="mono">{eh.points}</strong>
-                  {eh.event_transfers_cost > 0 && (
-                    <span className="text-danger mono"> (-{eh.event_transfers_cost})</span>
-                  )}
-                  {' '}· Net <strong className="mono text-emerald">{eh.points - (eh.event_transfers_cost || 0)}</strong>
-                  {' '}· Bench <strong className="mono">{eh.points_on_bench}</strong>
-                </>
-              )}
-            </div>
+        {/* Compact Modal Controls Bar */}
+        <div className="modal-topbar">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-bold text-muted" style={{ textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+              Squad Overview
+            </span>
+            <span className="text-xs text-muted mono">ID {entry.entry}</span>
           </div>
 
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                className="btn btn-icon"
+                className="btn btn-icon btn-sm"
                 disabled={!canPrev || loading}
                 onClick={() => canPrev && setGw(availableGws[gwIdx - 1])}
                 aria-label="GW sebelumnya"
               >
-                <ChevronLeft size={16} />
+                <ChevronLeft size={15} />
               </button>
-              <span className="mono font-bold" style={{ minWidth: 58, textAlign: 'center' }}>
+              <span className="mono font-bold text-sm" style={{ minWidth: 52, textAlign: 'center' }}>
                 GW {gw}
               </span>
               <button
                 type="button"
-                className="btn btn-icon"
+                className="btn btn-icon btn-sm"
                 disabled={!canNext || loading}
                 onClick={() => canNext && setGw(availableGws[gwIdx + 1])}
                 aria-label="GW berikutnya"
               >
-                <ChevronRight size={16} />
+                <ChevronRight size={15} />
               </button>
             </div>
-            <button type="button" className="btn btn-icon" onClick={onClose} aria-label="Tutup modal skuad">
+            <button type="button" className="btn btn-icon btn-sm" onClick={onClose} aria-label="Tutup modal skuad">
               <X size={16} />
             </button>
           </div>
         </div>
 
         {/* Body */}
-        <div className="modal-body">
+        <div className="modal-body" style={{ paddingTop: 14 }}>
+          {/* Overview Header (FPL Gameweek style) */}
+          <SquadOverviewHeader
+            overview={overview}
+            gw={gw}
+            showPitchToggle
+            pitchView={pitchView}
+            onTogglePitchView={() => setPitchView((v) => !v)}
+          />
+
           {loading ? (
-            <div className="loading-state">
+            <div className="loading-state" style={{ padding: '40px 20px' }}>
               <div className="spinner" />
               <span>Memuat formasi &amp; statistik pemain GW {gw}...</span>
             </div>
           ) : error ? (
-            <div className="status-banner error">{error}</div>
+            <div className="status-banner error mt-3">{error}</div>
           ) : picks.length === 0 ? (
             <div className="empty-state">Skuad tidak tersedia untuk GW {gw}.</div>
           ) : (
             <>
-              {/* Pitch View */}
-              <div className="pitch">
-                {rows.map((row, idx) => (
-                  <div className="pitch-row" key={idx}>
-                    {row.map((p) => {
-                      const isTc = p.is_captain && p.multiplier === 3;
-                      return (
+              {pitchView ? (
+                <>
+                  {/* Pitch View */}
+                  <div className="pitch mt-3">
+                    {rows.map((row, idx) => (
+                      <div className="pitch-row" key={idx}>
+                        {row.map((p) => {
+                          const isTc = p.is_captain && p.multiplier === 3;
+                          return (
+                            <button
+                              key={p.element}
+                              type="button"
+                              className={`player-card ${selectedElId === p.element ? 'selected' : ''}`}
+                              onClick={() => setSelectedElId(selectedElId === p.element ? null : p.element)}
+                            >
+                              <div className="jersey-wrap">
+                                <JerseySvg teamShort={p.team?.short_name} isGk={p.isGk} size={44} />
+                                {p.is_captain && (
+                                  <span className={`cap-badge ${isTc ? 'tc' : ''}`}>{isTc ? 'TC' : 'C'}</span>
+                                )}
+                                {p.is_vice_captain && !p.is_captain && (
+                                  <span className="cap-badge vc">VC</span>
+                                )}
+                              </div>
+                              <div className="player-plate">
+                                <div className="player-name">{p.el?.web_name || `#${p.element}`}</div>
+                                <div className="player-pts">
+                                  {p.displayPts}
+                                  {p.multiplier > 1 ? ` (${p.rawPts}×${p.multiplier})` : ''}
+                                </div>
+                                <div className="player-opp">{p.opp}</div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Bench Strip (Camat) */}
+                  <div className="bench-strip">
+                    <div className="flex items-center justify-between mb-2">
+                      <span
+                        className="text-xs font-bold text-muted"
+                        style={{ textTransform: 'uppercase', letterSpacing: '0.04em' }}
+                      >
+                        Bangku Cadangan (Camat)
+                      </span>
+                      <span className="mono text-xs font-bold text-espresso">
+                        Total Bench: {eh?.points_on_bench ?? bench.reduce((s, p) => s + p.rawPts, 0)} pts
+                      </span>
+                    </div>
+                    <div className="bench-row">
+                      {bench.map((p) => (
                         <button
                           key={p.element}
                           type="button"
                           className={`player-card ${selectedElId === p.element ? 'selected' : ''}`}
                           onClick={() => setSelectedElId(selectedElId === p.element ? null : p.element)}
                         >
-                          <div className="jersey-wrap">
-                            <JerseySvg teamShort={p.team?.short_name} isGk={p.isGk} size={44} />
-                            {p.is_captain && (
-                              <span className={`cap-badge ${isTc ? 'tc' : ''}`}>{isTc ? 'TC' : 'C'}</span>
-                            )}
-                            {p.is_vice_captain && !p.is_captain && (
-                              <span className="cap-badge vc">VC</span>
-                            )}
-                          </div>
+                          <JerseySvg teamShort={p.team?.short_name} isGk={p.isGk} size={38} />
                           <div className="player-plate">
                             <div className="player-name">{p.el?.web_name || `#${p.element}`}</div>
-                            <div className="player-pts">
-                              {p.displayPts}
-                              {p.multiplier > 1 ? ` (${p.rawPts}×${p.multiplier})` : ''}
+                            <div className="player-pts">{p.rawPts}</div>
+                            <div className="player-opp">
+                              {getPositionLabel(p.el?.element_type)} · {p.opp}
                             </div>
-                            <div className="player-opp">{p.opp}</div>
                           </div>
                         </button>
-                      );
-                    })}
+                      ))}
+                    </div>
                   </div>
-                ))}
-              </div>
-
-              {/* Bench Strip (Camat) */}
-              <div className="bench-strip">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-bold text-muted" style={{ textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Bangku Cadangan (Camat)
-                  </span>
-                  <span className="mono text-xs font-bold text-espresso">
-                    Total Bench: {eh?.points_on_bench ?? bench.reduce((s, p) => s + p.rawPts, 0)} pts
-                  </span>
+                </>
+              ) : (
+                /* List View */
+                <div className="card mt-3" style={{ overflow: 'hidden' }}>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Pos</th>
+                          <th>Pemain</th>
+                          <th className="num">Min</th>
+                          <th className="num">G/A</th>
+                          <th className="num">CS</th>
+                          <th className="num">B (BPS)</th>
+                          <th className="num">xG/xA</th>
+                          <th className="num">Pts</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {starters.map((p) => renderListRow(p, false))}
+                        <tr className="list-divider-row">
+                          <td colSpan={8}>
+                            <div className="flex items-center justify-between text-xs font-bold text-muted">
+                              <span>BANGKU CADANGAN (CAMAT)</span>
+                              <span className="mono text-espresso">
+                                Bench: {eh?.points_on_bench ?? bench.reduce((s, p) => s + p.rawPts, 0)} pts
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                        {bench.map((p) => renderListRow(p, true))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-                <div className="bench-row">
-                  {bench.map((p) => (
-                    <button
-                      key={p.element}
-                      type="button"
-                      className={`player-card ${selectedElId === p.element ? 'selected' : ''}`}
-                      onClick={() => setSelectedElId(selectedElId === p.element ? null : p.element)}
-                    >
-                      <JerseySvg teamShort={p.team?.short_name} isGk={p.isGk} size={38} />
-                      <div className="player-plate">
-                        <div className="player-name">{p.el?.web_name || `#${p.element}`}</div>
-                        <div className="player-pts">{p.rawPts}</div>
-                        <div className="player-opp">
-                          {getPositionLabel(p.el?.element_type)} · {p.opp}
-                        </div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              )}
 
               {/* Auto-subs */}
               {autoSubs.length > 0 && (
@@ -281,7 +412,7 @@ export default function SquadModal({
                 <div className="player-detail-box">
                   <div className="flex items-center justify-between gap-2 wrap">
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 wrap">
                         <strong style={{ fontSize: 15 }}>
                           {selectedPlayer.el?.first_name} {selectedPlayer.el?.second_name}
                         </strong>
@@ -291,6 +422,11 @@ export default function SquadModal({
                         <span className="badge badge-emerald mono">
                           £{formatNum((selectedPlayer.el?.now_cost || 0) / 10, 1)}m
                         </span>
+                        {selectedPlayer.el?.selected_by_percent && (
+                          <span className="badge badge-neutral mono">
+                            Own {selectedPlayer.el.selected_by_percent}%
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-muted mt-2">
                         Lawan GW {gw}: <strong>{selectedPlayer.opp}</strong> · Poin Mentah:{' '}
@@ -337,7 +473,7 @@ export default function SquadModal({
                 </div>
               ) : (
                 <p className="text-xs text-muted mt-3" style={{ textAlign: 'center', marginBottom: 0 }}>
-                  Klik jersey pemain di lapangan atau bangku cadangan untuk melihat rincian statistik (gol, assist, CS, bonus, BPS, xG, xA, kartu).
+                  Klik {pitchView ? 'jersey pemain' : 'baris pemain'} untuk melihat rincian statistik (gol, assist, CS, bonus, BPS, xG, xA, kartu).
                 </p>
               )}
             </>

@@ -508,6 +508,11 @@ export default function App() {
                   activeEntries={activeEntries}
                   bootstrap={bootstrap}
                   chipWindows={analytics.chipWindows}
+                  histories={bundle?.histories || {}}
+                  perGwRows={analytics.perGwRows}
+                  availableGws={analytics.gws}
+                  defaultGw={selectedGw || analytics.latestGw}
+                  onOpenSquad={openSquad}
                 />
               )}
 
@@ -553,6 +558,9 @@ export default function App() {
         availableGws={analytics.gws}
         bootstrap={bootstrap}
         fixtures={fixtures}
+        histories={bundle?.histories || {}}
+        perGwRows={analytics.perGwRows}
+        chipWindows={analytics.chipWindows}
       />
     </div>
   );

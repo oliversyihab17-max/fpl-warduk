@@ -1025,3 +1025,416 @@ export function computeImpactAndFlop(impactData, bootstrap) {
     minStarts,
   };
 }
+
+/**
+ * LiveFPL-style Effective Ownership (EO) Differentials & Threats computation.
+ * Supports:
+ * - scope: 'gw' (single GW) | 'season' (aggregate across all GWs in eoData.gws)
+ * - fieldMode: 'league' (exact active league EO including C/TC/bench) | 'global' (official FPL selected_by_percent)
+ *
+ * Core formulas (matching LiveFPL):
+ * - Your EO %   = multiplier * 100 (0% if not owned / benched without BB, 100% started, 200% C, 300% TC)
+ * - Field EO %  = exact league EO % (sum(multiplier)/N * 100) OR global selected_by_percent
+ * - EO Gap (%)  = Your EO % - Field EO %
+ *     > 0%  => Differential (green ↑)
+ *     < 0%  => Threat (red ↓)
+ * - Impact (pts) = (EO Gap / 100) * raw_pts
+ */
+export function computeEoImpact({
+  eoData,
+  bootstrap,
+  mode = 'gw', // 'gw' | 'season'
+  selectedGw = null,
+  fieldMode = 'league', // 'league' | 'global'
+}) {
+  if (!eoData?.gws?.length || !bootstrap?.elements?.length) {
+    return {
+      differentials: [],
+      threats: [],
+      allPlayers: [],
+      summary: {
+        analyzedGws: 0,
+        gw: selectedGw,
+        fieldCount: 0,
+        yourGross: 0,
+        yourHit: 0,
+        yourNet: 0,
+        fieldAvgGross: 0,
+        fieldAvgNet: 0,
+        netVsField: 0,
+        sumImpactPts: 0,
+      },
+    };
+  }
+
+  const elementsById = {};
+  for (const el of bootstrap.elements) elementsById[el.id] = el;
+  const teamsById = {};
+  for (const t of bootstrap.teams) teamsById[t.id] = t;
+
+  const targetGws =
+    mode === 'gw'
+      ? eoData.gws.filter((g) => g.gw === (selectedGw ?? eoData.gws[eoData.gws.length - 1]?.gw))
+      : eoData.gws;
+
+  if (!targetGws.length) {
+    return {
+      differentials: [],
+      threats: [],
+      allPlayers: [],
+      summary: {
+        analyzedGws: 0,
+        gw: selectedGw,
+        fieldCount: 0,
+        yourGross: 0,
+        yourHit: 0,
+        yourNet: 0,
+        fieldAvgGross: 0,
+        fieldAvgNet: 0,
+        netVsField: 0,
+        sumImpactPts: 0,
+      },
+    };
+  }
+
+  const agg = {};
+  let yourGross = 0;
+  let yourHit = 0;
+  let yourNet = 0;
+  let fieldAvgGross = 0;
+  let fieldAvgNet = 0;
+  let fplAvgSum = 0;
+  let sumImpactPts = 0;
+
+  const ensurePlayer = (eid) => {
+    if (!agg[eid]) {
+      const el = elementsById[eid];
+      if (!el) return null;
+      const team = teamsById[el.team];
+      agg[eid] = {
+        id: eid,
+        web_name: el.web_name,
+        first_name: el.first_name,
+        second_name: el.second_name,
+        team_id: el.team,
+        team_short: team?.short_name || 'PL',
+        element_type: el.element_type,
+        isGk: el.element_type === 1,
+        price_m: (el.now_cost || 45) / 10,
+        global_own_pct: parseFloat(el.selected_by_percent || '0') || 0,
+        // Per-GW snapshot (meaningful in 'gw' mode)
+        yourEo: 0,
+        fieldEo: 0,
+        fieldOwn: 0,
+        fieldCap: 0,
+        eoGap: 0,
+        rawPts: 0,
+        mult: 0,
+        effectivePts: 0,
+        impactPts: 0,
+        isCaptain: false,
+        isVice: false,
+        isBenched: false,
+        isOwned: false,
+        status: 'played',
+        minutes: 0,
+        // Season aggregates
+        totalImpactPts: 0,
+        totalRawPts: 0,
+        totalEffectivePts: 0,
+        sumYourEo: 0,
+        sumFieldEo: 0,
+        sumEoGap: 0,
+        gwsInvolved: 0,
+        gwsOwned: 0,
+        gwsStarted: 0,
+        gwsCaptained: 0,
+        gwsAsDiff: 0,
+        gwsAsThreat: 0,
+        bestGw: null,
+        worstGw: null,
+        breakdown: [],
+      };
+    }
+    return agg[eid];
+  };
+
+  for (const gwRow of targetGws) {
+    yourGross += Number(gwRow.gross) || 0;
+    yourHit += Number(gwRow.hit) || 0;
+    yourNet += (Number(gwRow.gross) || 0) - (Number(gwRow.hit) || 0);
+    fieldAvgGross += Number(gwRow.field_avg_gross) || 0;
+    fieldAvgNet += Number(gwRow.field_avg_net) || 0;
+    fplAvgSum += Number(gwRow.fpl_avg_score) || 0;
+
+    const myPickById = {};
+    for (const pk of gwRow.picks || []) {
+      myPickById[pk.element] = pk;
+    }
+
+    const candidateIds = new Set([
+      ...Object.keys(myPickById).map(Number),
+      ...Object.keys(gwRow.field_eo || {}).map(Number),
+      ...Object.keys(gwRow.player_stats || {}).map(Number),
+    ]);
+
+    for (const eid of candidateIds) {
+      const el = elementsById[eid];
+      if (!el) continue;
+
+      const pk = myPickById[eid] || null;
+      const st = gwRow.player_stats?.[eid] || { pts: 0, minutes: 0, starts: 0, status: 'yet_to_play' };
+      const mult = pk ? Number(pk.multiplier) || 0 : 0;
+      const yourEo = mult * 100;
+
+      const leagueEo = Number(gwRow.field_eo?.[eid]) || 0;
+      const leagueOwn = Number(gwRow.field_own?.[eid]) || 0;
+      const leagueCap = Number(gwRow.field_cap?.[eid]) || 0;
+      const globalOwn = parseFloat(el.selected_by_percent || '0') || 0;
+
+      const fieldEo = fieldMode === 'global' ? globalOwn : leagueEo;
+      const eoGap = yourEo - fieldEo;
+
+      // Skip totally irrelevant players (neither owned nor any meaningful field EO)
+      if (!pk && fieldEo <= 0.01) continue;
+      if (fieldMode === 'global' && !pk && globalOwn < 5) continue;
+
+      const p = ensurePlayer(eid);
+      if (!p) continue;
+
+      const rawPts = Number(st.pts) || 0;
+      const effPts = rawPts * mult;
+      const impact = (eoGap / 100) * rawPts;
+
+      if (fieldMode === 'league') {
+        sumImpactPts += impact;
+      } else {
+        sumImpactPts += impact;
+      }
+
+      // Update latest / single GW fields
+      p.yourEo = yourEo;
+      p.fieldEo = fieldEo;
+      p.fieldOwn = fieldMode === 'global' ? globalOwn : leagueOwn;
+      p.fieldCap = fieldMode === 'global' ? 0 : leagueCap;
+      p.eoGap = eoGap;
+      p.rawPts = rawPts;
+      p.mult = mult;
+      p.effectivePts = effPts;
+      p.impactPts = impact;
+      p.isOwned = Boolean(pk);
+      p.isBenched = Boolean(pk && mult === 0);
+      p.isCaptain = Boolean(pk?.is_captain);
+      p.isVice = Boolean(pk?.is_vice_captain);
+      p.status = st.status || 'played';
+      p.minutes = st.minutes ?? 0;
+
+      // Accumulate season stats
+      p.totalImpactPts += impact;
+      p.totalRawPts += rawPts;
+      p.totalEffectivePts += effPts;
+      p.sumYourEo += yourEo;
+      p.sumFieldEo += fieldEo;
+      p.sumEoGap += eoGap;
+      p.gwsInvolved += 1;
+      if (pk) p.gwsOwned += 1;
+      if (mult > 0) p.gwsStarted += 1;
+      if (mult > 1) p.gwsCaptained += 1;
+      if (eoGap > 0.05) p.gwsAsDiff += 1;
+      if (eoGap < -0.05) p.gwsAsThreat += 1;
+
+      if (!p.bestGw || impact > p.bestGw.impactPts) {
+        p.bestGw = { gw: gwRow.gw, impactPts: impact, rawPts, eoGap, yourEo, fieldEo };
+      }
+      if (!p.worstGw || impact < p.worstGw.impactPts) {
+        p.worstGw = { gw: gwRow.gw, impactPts: impact, rawPts, eoGap, yourEo, fieldEo };
+      }
+
+      p.breakdown.push({
+        gw: gwRow.gw,
+        yourEo,
+        fieldEo,
+        eoGap,
+        rawPts,
+        mult,
+        impactPts: impact,
+        isCaptain: Boolean(pk?.is_captain),
+        isVice: Boolean(pk?.is_vice_captain),
+        isBenched: Boolean(pk && mult === 0),
+        status: st.status || 'played',
+      });
+    }
+  }
+
+  const analyzedGws = targetGws.length;
+  const allPlayers = Object.values(agg).map((p) => {
+    const avgYourEo = analyzedGws ? p.sumYourEo / analyzedGws : 0;
+    const avgFieldEo = analyzedGws ? p.sumFieldEo / analyzedGws : 0;
+    const avgEoGap = analyzedGws ? p.sumEoGap / analyzedGws : 0;
+    return {
+      ...p,
+      avgYourEo,
+      avgFieldEo,
+      avgEoGap,
+    };
+  });
+
+  // Classify Differentials vs Threats
+  // In Per GW mode: strictly follow LiveFPL: eoGap > 0 => Differential, eoGap < 0 => Threat!
+  //   (Note: a player you bench who scores points has yourEo = 0, fieldEo > 0 => eoGap < 0 => Threat!)
+  // In Per Season mode: totalImpactPts > 0 => Differential (or positive avgEoGap when 0 pts), totalImpactPts < 0 => Threat!
+  let differentials;
+  let threats;
+
+  if (mode === 'gw') {
+    differentials = allPlayers
+      .filter((p) => p.eoGap > 0.05)
+      .sort((a, b) => b.impactPts - a.impactPts || b.eoGap - a.eoGap || b.rawPts - a.rawPts);
+
+    threats = allPlayers
+      .filter((p) => p.eoGap < -0.05)
+      .sort((a, b) => a.impactPts - b.impactPts || a.eoGap - b.eoGap || b.rawPts - a.rawPts);
+  } else {
+    differentials = allPlayers
+      .filter((p) => p.totalImpactPts > 0.05)
+      .sort((a, b) => b.totalImpactPts - a.totalImpactPts || b.avgEoGap - a.avgEoGap);
+
+    threats = allPlayers
+      .filter((p) => p.totalImpactPts < -0.05)
+      .sort((a, b) => a.totalImpactPts - b.totalImpactPts || a.avgEoGap - b.avgEoGap);
+  }
+
+  const refGross = fieldMode === 'global' ? fplAvgSum : fieldAvgGross;
+  const refNet = fieldMode === 'global' ? fplAvgSum : fieldAvgNet;
+
+  return {
+    differentials,
+    threats,
+    allPlayers,
+    summary: {
+      analyzedGws,
+      gw: mode === 'gw' ? targetGws[0].gw : null,
+      fieldCount: targetGws[targetGws.length - 1]?.field_count || 0,
+      yourGross,
+      yourHit,
+      yourNet,
+      fieldAvgGross: refGross,
+      fieldAvgNet: refNet,
+      fplAvgScore: fplAvgSum,
+      netVsField: yourGross - refGross,
+      netAfterHitVsField: yourNet - refNet,
+      sumImpactPts,
+    },
+  };
+}
+
+/**
+ * Build Squad Overview header data matching FPL Gameweek / LiveFPL card layout.
+ */
+export function computeSquadOverview({
+  entry,
+  entryInfo,
+  history,
+  picksData,
+  gw,
+  leagueAvgNet = null,
+  fplAvgScore = null,
+  chipWindows = null,
+}) {
+  const currentRows = history?.current || [];
+  const pastSeasons = history?.past || [];
+  const chipsUsedRaw = history?.chips || [];
+
+  const eh = picksData?.entry_history || currentRows.find((r) => r.event === gw) || null;
+  const prevRow = gw ? currentRows.find((r) => r.event === gw - 1) : null;
+
+  // Last 3 seasons average overall rank
+  const last3 = pastSeasons.slice(-3).filter((s) => Number(s.rank) > 0);
+  const last3AvgRank = last3.length
+    ? Math.round(last3.reduce((acc, s) => acc + Number(s.rank), 0) / last3.length)
+    : null;
+  const yearsActive = entryInfo?.years_active ?? (pastSeasons.length || null);
+
+  const gwPoints = eh?.points ?? entryInfo?.summary_event_points ?? 0;
+  const transfersCost = eh?.event_transfers_cost ?? 0;
+  const transfersCount = eh?.event_transfers ?? 0;
+  const gwNet = gwPoints - transfersCost;
+  const totalPoints = eh?.total_points ?? entryInfo?.summary_overall_points ?? 0;
+  const overallRank = eh?.overall_rank ?? entryInfo?.summary_overall_rank ?? null;
+  const gwRank = eh?.rank ?? entryInfo?.summary_event_rank ?? null;
+
+  // Rank arrow: positive delta means improved (lower rank number than previous GW)
+  let rankTrend = 'flat'; // 'up' | 'down' | 'flat'
+  let rankDiff = 0;
+  if (overallRank && prevRow?.overall_rank) {
+    rankDiff = prevRow.overall_rank - overallRank;
+    if (rankDiff > 0) rankTrend = 'up';
+    else if (rankDiff < 0) rankTrend = 'down';
+  }
+
+  // Team Value & Bank (stored as tenths in FPL API)
+  const rawVal = eh?.value ?? entryInfo?.last_deadline_value ?? null;
+  const rawBank = eh?.bank ?? entryInfo?.last_deadline_bank ?? null;
+  const totalValueM = rawVal !== null ? rawVal / 10 : null;
+  const bankM = rawBank !== null ? rawBank / 10 : null;
+  const squadValueM = totalValueM !== null && bankM !== null ? totalValueM - bankM : null;
+
+  // Used chips with semester suffix (BB1, TC1, WC1, FH1 / BB2, ...)
+  const s1Stop = chipWindows?.s1?.stop || 19;
+  const chipCodeMap = {
+    bboost: { code: 'BB', colorClass: 'chip-bb' },
+    '3xc': { code: 'TC', colorClass: 'chip-tc' },
+    wildcard: { code: 'WC', colorClass: 'chip-wc' },
+    freehit: { code: 'FH', colorClass: 'chip-fh' },
+  };
+  const usedChips = chipsUsedRaw
+    .slice()
+    .sort((a, b) => a.event - b.event)
+    .map((c) => {
+      const meta = chipCodeMap[c.name] || { code: c.name.toUpperCase(), colorClass: 'badge-neutral' };
+      const sem = Number(c.event) <= s1Stop ? '1' : '2';
+      return {
+        name: c.name,
+        event: c.event,
+        label: `${meta.code}${sem}`,
+        colorClass: meta.colorClass,
+      };
+    });
+
+  // Safety / Reference score (uses exact active mini-league average net when provided, fallback to FPL GW avg)
+  const hasLeagueAvg = leagueAvgNet !== null && Number.isFinite(leagueAvgNet);
+  const safetyScore = hasLeagueAvg
+    ? Math.round(leagueAvgNet)
+    : fplAvgScore !== null && Number.isFinite(fplAvgScore)
+      ? Math.round(fplAvgScore)
+      : null;
+  const safetyLabel = hasLeagueAvg ? 'Avg Liga' : 'Avg FPL';
+  const safetyDelta = safetyScore !== null ? gwNet - safetyScore : null;
+
+  return {
+    entryId: entry?.entry ?? entryInfo?.id ?? null,
+    entryName: entry?.entry_name ?? entryInfo?.name ?? '-',
+    playerName: entry?.player_name ?? entryInfo?.player_name ?? '-',
+    yearsActive,
+    pastSeasonsCount: pastSeasons.length,
+    last3AvgRank,
+    totalPoints,
+    gwPoints,
+    gwNet,
+    transfersCount,
+    transfersCost,
+    overallRank,
+    gwRank,
+    rankTrend,
+    rankDiff,
+    activeChip: picksData?.active_chip || null,
+    usedChips,
+    totalValueM,
+    squadValueM,
+    bankM,
+    benchPoints: eh?.points_on_bench ?? 0,
+    safetyScore,
+    safetyLabel,
+    safetyDelta,
+  };
+}

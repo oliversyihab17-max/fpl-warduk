@@ -33,16 +33,20 @@ Rank #3 - terakhir    : Iuran default Rp 8.000/GW`}
         <div className="guide-card">
           <h4 className="card-title mb-2">
             <Calculator size={15} className="text-emerald" />
-            2. Kalibrasi Impact &amp; Flop Index
+            2. Differentials &amp; Threats (EO LiveFPL) + Impact/Flop
           </h4>
           <div className="formula-box">
-            {`EffectivePts = ∑ (rawPts × multiplier)  [starter / BB]
-ExpectedPerStart = 1.6 + (price_m × 0.28)
-Defisit = (ExpectedPerStart × starts) - rawStarterPts
-CaptainWaste = ∑ max(0, 5 - rawPts) × (multiplier - 1)
-FlopIndex = Defisit + CaptainWaste
+            {`[EO LiveFPL — Per GW & Per Musim]
+Your EO %   = multiplier × 100 (0% bench, 100% start, 200% C, 300% TC)
+Field EO %  = Exact EO Liga (∑ mult / N × 100) atau Global selected_by_%
+ΔEO (%)     = Your EO % - Field EO %
+  • ΔEO > 0%  → Differential (hijau ↑)
+  • ΔEO < 0%  → Threat (merah ↓)
+Dampak Poin = (ΔEO / 100) × rawPts   [Σ = Gross − Avg Liga]
 
-Syarat: min 2× start (jika >= 4 GW) & exclude Top 3 Impact`}
+[Klasik Impact & Flop]
+ExpectedPerStart = 1.6 + (price_m × 0.28)
+FlopIndex = ((ExpectedPerStart × starts) - rawStarterPts) + CaptainWaste`}
           </div>
         </div>
 

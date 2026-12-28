@@ -162,6 +162,7 @@ async function getBootstrapData() {
     total_points: p.total_points,
     status: p.status,
     photo: p.photo,
+    selected_by_percent: p.selected_by_percent,
   }));
 
   const currentEvent = events.find((e) => e.is_current) || events.filter((e) => e.finished).slice(-1)[0] || events[0];
@@ -315,6 +316,10 @@ app.get('/api/entry/:id/info', async (req, res) => {
       summary_overall_rank: data.summary_overall_rank,
       summary_event_points: data.summary_event_points,
       summary_event_rank: data.summary_event_rank,
+      years_active: data.years_active ?? 0,
+      last_deadline_value: data.last_deadline_value ?? null,
+      last_deadline_bank: data.last_deadline_bank ?? null,
+      last_deadline_total_transfers: data.last_deadline_total_transfers ?? null,
       classic_leagues: classicLeagues,
       private_classic_leagues: classicLeagues.filter((l) => l.league_type === 'x'),
       stale,
@@ -614,6 +619,231 @@ app.get('/api/entry/:id/impact-data', async (req, res) => {
     res.json({ entry_id: entryId, from_gw: fromGw, to_gw: toGw, gws: gwData, stale });
   } catch (err) {
     res.status(502).json({ error: err.message || 'Gagal memuat data Impact & Flop' });
+  }
+});
+
+// LiveFPL-style EO Impact (Differentials & Threats) per GW and across a GW range
+app.get('/api/entry/:id/eo-impact', async (req, res) => {
+  const entryId = Number(req.params.id);
+  const fromGw = Math.max(Number(req.query.fromGw) || 1, 1);
+  const toGw = Math.min(Number(req.query.toGw) || 38, 38);
+  const rawFieldIds = String(req.query.fieldIds || '')
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .slice(0, 50);
+
+  if (!Number.isFinite(entryId) || entryId <= 0) {
+    return res.status(400).json({ error: 'Entry ID tidak valid' });
+  }
+
+  const fieldIdSet = new Set(rawFieldIds.length ? rawFieldIds : [entryId]);
+  const allIds = Array.from(new Set([entryId, ...fieldIdSet]));
+
+  try {
+    const [bootRes, fixturesRes] = await Promise.all([
+      getBootstrapData(),
+      fetchFplJson('/fixtures/', TTL.FIXTURES).catch(() => ({ data: [], stale: true })),
+    ]);
+    const { data: boot, finishedSet } = bootRes;
+    const fixtures = fixturesRes.data || [];
+
+    const teamByElement = {};
+    const highOwnIds = new Set();
+    for (const el of boot.elements || []) {
+      teamByElement[el.id] = el.team;
+      if (parseFloat(el.selected_by_percent || '0') >= 5) {
+        highOwnIds.add(el.id);
+      }
+    }
+
+    // Build per-GW per-team fixture status
+    const fixtureStatusByGw = {};
+    for (const f of fixtures) {
+      if (!f.event) continue;
+      if (!fixtureStatusByGw[f.event]) fixtureStatusByGw[f.event] = {};
+      for (const tid of [f.team_h, f.team_a]) {
+        if (!fixtureStatusByGw[f.event][tid]) {
+          fixtureStatusByGw[f.event][tid] = { anyStarted: false, anyLive: false, anyUpcoming: false, allFinished: true };
+        }
+        const st = fixtureStatusByGw[f.event][tid];
+        const isFin = Boolean(f.finished || f.finished_provisional);
+        const isStarted = Boolean(f.started);
+        if (isStarted) st.anyStarted = true;
+        if (isStarted && !isFin) st.anyLive = true;
+        if (!isStarted && !isFin) st.anyUpcoming = true;
+        if (!isFin) st.allFinished = false;
+      }
+    }
+
+    const resolveTeamStatus = (gw, teamId, isGwFinished) => {
+      const st = fixtureStatusByGw[gw]?.[teamId];
+      if (!st) return isGwFinished ? 'played' : 'yet_to_play';
+      if (st.anyLive) return 'playing';
+      if (st.allFinished) return 'played';
+      if (st.anyUpcoming && !st.anyStarted) return 'yet_to_play';
+      if (st.anyUpcoming) return 'yet_to_play';
+      return isGwFinished ? 'played' : 'yet_to_play';
+    };
+
+    const validGws = boot.events
+      .filter((e) => e.id >= fromGw && e.id <= toGw && (e.finished || e.is_current))
+      .map((e) => e.id);
+
+    const gwData = [];
+    let stale = Boolean(bootRes.stale || fixturesRes.stale);
+
+    await mapWithConcurrency(validGws, async (gw) => {
+      const ttl = getGwTtl(gw, finishedSet);
+      const isGwFinished = finishedSet.has(Number(gw));
+      try {
+        const lRes = await fetchFplJson(`/event/${gw}/live/`, ttl);
+        if (lRes.stale) stale = true;
+        const statsById = {};
+        for (const el of lRes.data.elements || []) {
+          statsById[el.id] = {
+            pts: el.stats?.total_points ?? 0,
+            minutes: el.stats?.minutes ?? 0,
+            starts: el.stats?.starts ?? 0,
+          };
+        }
+
+        const picksByEntry = {};
+        await mapWithConcurrency(allIds, async (eid) => {
+          try {
+            const pRes = await fetchFplJson(`/entry/${eid}/event/${gw}/picks/`, ttl);
+            if (pRes.stale) stale = true;
+            picksByEntry[eid] = pRes.data;
+          } catch {
+            picksByEntry[eid] = null;
+          }
+        });
+
+        const targetData = picksByEntry[entryId];
+        if (!targetData) return;
+
+        // Compute exact league EO across fieldIdSet entries that participated in this GW
+        const eoSum = {};
+        const ownSum = {};
+        const capSum = {};
+        const benchSum = {};
+        let fieldCount = 0;
+        let fieldGrossSum = 0;
+        let fieldNetSum = 0;
+        const relevantIds = new Set(highOwnIds);
+
+        for (const fid of fieldIdSet) {
+          const pd = picksByEntry[fid];
+          if (!pd?.picks?.length) continue;
+          fieldCount += 1;
+          const gross = Number(pd.entry_history?.points) || 0;
+          const hit = Number(pd.entry_history?.event_transfers_cost) || 0;
+          fieldGrossSum += gross;
+          fieldNetSum += gross - hit;
+          for (const pk of pd.picks) {
+            const eid = pk.element;
+            const mult = Number(pk.multiplier) || 0;
+            relevantIds.add(eid);
+            if (mult > 0) {
+              eoSum[eid] = (eoSum[eid] || 0) + mult;
+              ownSum[eid] = (ownSum[eid] || 0) + 1;
+            } else {
+              benchSum[eid] = (benchSum[eid] || 0) + 1;
+            }
+            if (mult > 1) {
+              capSum[eid] = (capSum[eid] || 0) + (mult - 1);
+            }
+          }
+        }
+
+        // Also include target picks + any player scoring >= 5 pts in this GW (for global threats)
+        for (const pk of targetData.picks || []) relevantIds.add(pk.element);
+        for (const [idStr, st] of Object.entries(statsById)) {
+          if (st.pts >= 6) relevantIds.add(Number(idStr));
+        }
+
+        const fieldEo = {};
+        const fieldOwn = {};
+        const fieldCap = {};
+        const fieldBench = {};
+        if (fieldCount > 0) {
+          for (const eid of Object.keys(eoSum)) {
+            fieldEo[eid] = (eoSum[eid] / fieldCount) * 100;
+          }
+          for (const eid of Object.keys(ownSum)) {
+            fieldOwn[eid] = (ownSum[eid] / fieldCount) * 100;
+          }
+          for (const eid of Object.keys(capSum)) {
+            fieldCap[eid] = (capSum[eid] / fieldCount) * 100;
+          }
+          for (const eid of Object.keys(benchSum)) {
+            fieldBench[eid] = (benchSum[eid] / fieldCount) * 100;
+          }
+        }
+
+        const playerStats = {};
+        for (const eid of relevantIds) {
+          const st = statsById[eid] || { pts: 0, minutes: 0, starts: 0 };
+          const teamId = teamByElement[eid];
+          let matchStatus = resolveTeamStatus(gw, teamId, isGwFinished);
+          if (matchStatus === 'played' && st.minutes === 0) matchStatus = 'dnp';
+          playerStats[eid] = {
+            pts: st.pts,
+            minutes: st.minutes,
+            starts: st.starts,
+            status: matchStatus,
+          };
+        }
+
+        const evInfo = boot.events.find((e) => e.id === gw);
+
+        gwData.push({
+          gw,
+          is_finished: isGwFinished,
+          fpl_avg_score: evInfo?.average_entry_score ?? 0,
+          active_chip: targetData.active_chip,
+          gross: Number(targetData.entry_history?.points) || 0,
+          hit: Number(targetData.entry_history?.event_transfers_cost) || 0,
+          entry_history: targetData.entry_history || null,
+          picks: (targetData.picks || []).map((pk) => {
+            const st = playerStats[pk.element] || { pts: 0, minutes: 0, starts: 0, status: 'yet_to_play' };
+            return {
+              element: pk.element,
+              position: pk.position,
+              multiplier: pk.multiplier,
+              is_captain: pk.is_captain,
+              is_vice_captain: pk.is_vice_captain,
+              raw_pts: st.pts,
+              minutes: st.minutes,
+              starts: st.starts,
+              status: st.status,
+            };
+          }),
+          field_count: fieldCount,
+          field_avg_gross: fieldCount > 0 ? fieldGrossSum / fieldCount : 0,
+          field_avg_net: fieldCount > 0 ? fieldNetSum / fieldCount : 0,
+          field_eo: fieldEo,
+          field_own: fieldOwn,
+          field_cap: fieldCap,
+          field_bench: fieldBench,
+          player_stats: playerStats,
+        });
+      } catch {
+        // Skip GW if unavailable
+      }
+    });
+
+    gwData.sort((a, b) => a.gw - b.gw);
+    res.json({
+      entry_id: entryId,
+      from_gw: fromGw,
+      to_gw: toGw,
+      field_ids_count: fieldIdSet.size,
+      gws: gwData,
+      stale,
+    });
+  } catch (err) {
+    res.status(502).json({ error: err.message || 'Gagal memuat data EO Differentials & Threats' });
   }
 });
 
