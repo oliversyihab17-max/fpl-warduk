@@ -29,3 +29,10 @@ Mode pengembangan (2 terminal):
 npm run dev:server   # Express API di :3001
 npm run dev          # Vite HMR di :5173 (proxy /api -> :3001)
 ```
+
+## Deploy
+
+Aplikasi memakai single Node server (`server.mjs`) untuk menghindari CORS API resmi FPL. Konfigurasi siap pakai sudah tersedia:
+- **Render**: pakai `render.yaml` (free tier, region `singapore`, healthcheck `/api/health`).
+- **Railway**: pakai `railway.json` (auto build & start, healthcheck `/api/health`).
+- **Docker / Cloud Run / Coolify / VPS**: pakai `Dockerfile` (multi-stage `node:22-alpine`, port dari `PORT` env).
